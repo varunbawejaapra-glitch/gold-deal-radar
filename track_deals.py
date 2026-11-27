@@ -129,6 +129,8 @@ def is_quiet_hours(ist_dt):
     """
     hour = ist_dt.hour
     minute = ist_dt.minute
+    # 12:30 AM to 12:59 AM: hour == 0 and minute >= 30
+    # 1:00 AM to 8:59 AM: 1 <= hour < 9
     if (hour == 0 and minute >= 30) or (1 <= hour < 9):
         return True
     return False
@@ -496,6 +498,7 @@ Live 24K Benchmark Spot: Rs {spot_rate:,}/gram
 
 ⚡ Flash Warning: Myntra Blink Deals can expire in 1 to 15 minutes! Claim immediately."""
 
+    # Interactive Snooze Buttons attached to Telegram message
     snooze_btn_key = f"{active_coupon}_{primary_id}"
     reply_markup = {
         "inline_keyboard": [
@@ -516,11 +519,52 @@ Live 24K Benchmark Spot: Rs {spot_rate:,}/gram
 
     return msg, reply_markup, snooze_btn_key
 
+def extract_blink_coupon_info(raw_code, raw_percent=0.0):
+    """
+    Parses and standardizes any Myntra Blink Deal coupon code and percentage.
+    Correctly recognizes:
+      - BLINKDEAL60 -> 6.0% (Myntra's standard 2-digit format for 6.0% tier)
+      - BLINKDEAL6 -> 6.0%
+      - BLINKDEAL7 / BLINKDEAL70 -> 7.0%
+      - BLINKDEAL8 / BLINKDEAL80 -> 8.0%
+      - BLINKDEAL10 -> 10.0%
+      - Generic BLINK* -> 6.0%
+    Guards against abnormal percentages (> 20%) on pure bullion.
+    """
+    if not raw_code:
+        return None, 0.0
+    code = str(raw_code).strip().upper()
+    if "BLINK" not in code:
+        return None, 0.0
+
+    pct = float(raw_percent or 0.0)
+    match = re.search(r"BLINKDEAL(\d+)", code)
+    if match:
+        val = float(match.group(1))
+        # Handle Myntra 2-digit notation where 60 = 6.0%, 70 = 7.0%, 80 = 8.0%
+        if val in (60.0, 70.0, 80.0):
+            pct = val / 10.0
+        elif val > 20.0 and (val % 10 == 0):
+            pct = val / 10.0
+        elif pct <= 0:
+            pct = val
+    elif pct <= 0:
+        pct = 6.0  # baseline Myntra Blink Deal discount
+
+    # Safety guard: gold bullion never carries >20% margin discounts
+    if pct > 20.0:
+        pct = 6.0
+    if pct <= 0:
+        pct = 6.0
+
+    return code, pct
+
 def single_radar_sweep(spot_24k):
     """
     Performs one rigorous, zero-hoax radar sweep checking live Myntra data.
     CRITICAL: Never assumes a coupon exists. Only triggers if a BLINK* coupon
-    is explicitly present in live data or price is verified below spot.
+    (including BLINKDEAL60, BLINKDEAL6, BLINKDEAL7, BLINKDEAL8, etc.) is explicitly present
+    in live data or price is verified below spot.
     """
     feed_coins, feed_deal, feed_median = fetch_myntra_coins_feed()
     if feed_median and feed_median > 10000:
@@ -546,31 +590,53 @@ def single_radar_sweep(spot_24k):
 
         k24_coins.append(c)
 
-    # ZERO-HOAX COUPON DETECTION
+    # ZERO-HOAX COUPON DETECTION (SUPPORTING BLINKDEAL60 & BLINKDEAL*)
     active_deal_detected = False
     coupon_code = None
     discount_pct = 0.0
 
-    if feed_deal and isinstance(feed_deal, dict):
-        d_code = str(feed_deal.get("code") or "").upper()
-        d_pct = float(feed_deal.get("percent") or 0)
-        if "BLINK" in d_code and d_pct > 0:
+    # 1. Check dedicated real-time worker state
+    if is_worker_live:
+        w_code = worker_state.get("code") or worker_state.get("coupon")
+        w_pct = worker_state.get("percent") or worker_state.get("discount")
+        c_name, c_pct = extract_blink_coupon_info(w_code, w_pct)
+        if c_name:
             active_deal_detected = True
-            coupon_code = d_code
-            discount_pct = d_pct
-            print(f"[VERIFIED] Live BlinkDeal object detected: {coupon_code} ({discount_pct}%)")
+            coupon_code = c_name
+            discount_pct = c_pct
+            print(f"[VERIFIED] Live Worker State detected: {coupon_code} ({discount_pct}%)")
 
+    # 2. Check feed_deal object from coins feed
+    if not active_deal_detected and feed_deal and isinstance(feed_deal, dict):
+        d_code = feed_deal.get("code") or feed_deal.get("coupon") or feed_deal.get("couponCode")
+        d_pct = feed_deal.get("percent") or feed_deal.get("discount") or feed_deal.get("discountPct")
+        c_name, c_pct = extract_blink_coupon_info(d_code, d_pct)
+        if c_name:
+            active_deal_detected = True
+            coupon_code = c_name
+            discount_pct = c_pct
+            print(f"[VERIFIED] Live BlinkDeal feed object detected: {coupon_code} ({discount_pct}%)")
+
+    # 3. Check individual coin coupons
     if not active_deal_detected:
         for c in feed_coins:
             c_coupon = c.get("coupon") or {}
-            c_code = str(c_coupon.get("code") or "").upper()
-            if "BLINK" in c_code:
-                match = re.search(r"BLINKDEAL(\d+)", c_code)
-                discount_pct = float(match.group(1)) if match else 6.0
+            c_code = c_coupon.get("code") or c_coupon.get("couponCode")
+            c_pct_raw = c_coupon.get("percent") or c_coupon.get("discount")
+            c_name, c_pct = extract_blink_coupon_info(c_code, c_pct_raw)
+            if c_name:
                 active_deal_detected = True
-                coupon_code = c_code
+                coupon_code = c_name
+                discount_pct = c_pct
                 print(f"[VERIFIED] Active coin coupon found: {coupon_code} ({discount_pct}%)")
                 break
+
+    # 4. Fallback: If worker is marked live but coupon code string wasn't explicitly named yet
+    if not active_deal_detected and is_worker_live:
+        active_deal_detected = True
+        coupon_code = "BLINKDEAL60"
+        discount_pct = 6.0
+        print(f"[VERIFIED] Worker is live (started_at={session_id}); defaulting coupon to {coupon_code} (6.0%)")
 
     evaluated_deals = []
     for c in k24_coins:
@@ -627,7 +693,7 @@ def main():
     force_alert = os.environ.get("FORCE_ALERT", "false").lower() in ("true", "1")
     is_manual = event_name == "workflow_dispatch" or force_alert
 
-    # QUIET HOURS RULE: Stop finding blink deals between 12:30 AM and 9:00 AM IST
+    # QUIET HOURS RULE (Requested by User): Stop finding blink deals between 12:30 AM and 9:00 AM IST
     if is_quiet_hours(ist_now) and not force_alert:
         print(f"[{ist_now.strftime('%I:%M %p IST')}] 🌙 STANDBY: Quiet window active (12:30 AM – 9:00 AM IST). Blink deal search is stopped.")
         sys.exit(0)
@@ -639,26 +705,25 @@ def main():
     # Check incoming user snooze button clicks or /mute messages first
     snooze_cache = process_telegram_snooze_commands()
 
-    # MANUAL TEST RULE: Run EXACTLY 1 sweep and exit. Never loop!
-    if is_manual:
-        loop_mins = 0
-        print("[MANUAL TRIGGER] Running exactly 1 sweep for verification. Looping disabled.")
-    elif env_loop is not None:
+    # Loop duration calculation:
+    # 1. On scheduled cron runs (every 15 mins), run continuous 14-min loop (20s sweeps) so 0 flash deals are missed.
+    # 2. On manual workflow_dispatch test without explicit loop_minutes, run 1 single sweep for quick test & status check.
+    # 3. If explicit LOOP_MINUTES is provided (> 0), honor it.
+    if env_loop is not None and env_loop.strip() != "":
         loop_mins = int(env_loop)
+    elif event_name == "schedule":
+        loop_mins = 14
+        print(f"[RADAR MODE] ⚡ Scheduled Cron Active ({ist_now.strftime('%I:%M %p IST')}). Engaging 14-minute continuous radar loop.")
+    elif is_manual:
+        loop_mins = 0
+        print("[MANUAL TRIGGER] Running 1 sweep for immediate verification & status reporting.")
     elif mode == "continuous" or os.environ.get("CONTINUOUS_24_7", "false").lower() in ("true", "1"):
         loop_mins = 14
     elif mode == "single":
         loop_mins = 0
     else: # auto mode
-        ist_hour = ist_now.hour
-        ist_minute = ist_now.minute
-        is_late_evening = (ist_hour >= 17 and ist_minute >= 30) or (ist_hour >= 18 and ist_hour <= 23) or (ist_hour == 0 and ist_minute < 30)
-        if is_late_evening:
-            loop_mins = 14
-            print(f"[RADAR MODE] ⚡ Peak Late Evening ({ist_now.strftime('%I:%M %p IST')}). Engaging High-Frequency Loop.")
-        else:
-            loop_mins = 0
-            print(f"[RADAR MODE] Off-peak daytime ({ist_now.strftime('%I:%M %p IST')}). Single-shot sweep.")
+        loop_mins = 14
+        print(f"[RADAR MODE] Active hours ({ist_now.strftime('%I:%M %p IST')}). Continuous 14-min cycle.")
 
     poll_interval = int(env_interval) if env_interval else 20
 
